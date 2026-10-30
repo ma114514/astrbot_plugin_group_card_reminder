@@ -7,11 +7,11 @@
     "hint": "点击“添加更多”，每项填一个 QQ 群号；也可填 aiocqhttp:GroupMessage:群号。列表为空时不扫描任何群"
   },
   "excluded_qq_ids": {
-    "description": "不加入 @ 名单的 QQ 号",
+    "description": "白名单 QQ 号",
     "type": "list",
     "item_type": "string",
     "default": [],
-    "hint": "每项填一个 QQ 号；只按此名单排除，不根据机器人标记或发送账号自动排除"
+    "hint": "每项填一个 QQ 号。名单内成员不会收到 @，也不会被自动踢出"
   },
   "keywords": {
     "description": "群名片检查字符列表",
@@ -25,7 +25,7 @@
     "type": "string",
     "options": ["缺少关键词时提醒", "包含关键词时提醒"],
     "default": "缺少关键词时提醒",
-    "hint": "正向：群名片未包含任何已添加字符时提醒；反向：群名片包含任意已添加字符时提醒"
+    "hint": "选“缺少关键词”时，名片不含任何一项就提醒；选“包含关键词”时，名片含任意一项就提醒"
   },
   "check_times": {
     "description": "每日提醒时间列表（北京时间）",
@@ -45,6 +45,12 @@
     "type": "int",
     "default": 0,
     "hint": "0 表示不限额；多个提醒时间共用当天额度。人数超额时优先提醒从未 @过的人；重复提醒的抽取权重每次减半。失败时预留额度不退回"
+  },
+  "kick_after_mentions": {
+    "description": "自动踢人：提醒次数",
+    "type": "int",
+    "default": 0,
+    "hint": "0 表示关闭；设为 N 后，第 N 次成功 @ 之后，下次检查仍不符合名片规则才踢出。踢出后仍可申请加群"
   },
   "reminder_text": {
     "description": "群内提醒文字",

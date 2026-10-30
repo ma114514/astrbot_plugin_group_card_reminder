@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -52,10 +53,11 @@ class PluginSettings:
     check_times: list[str]
     single_mention_limit: int
     daily_mention_limit: int
+    kick_after_mentions: int
     excluded_qq_ids: set[int]
 
 
-@register(PLUGIN_NAME, "ma114514", "定时检查 QQ 群名片包含条件并 @提醒", "0.1.0", "")
+@register(PLUGIN_NAME, "ma114514", "定时检查群名片并提醒", "0.2.0", "")
 class GroupCardReminder(Star):
     def __init__(self, context: Context, config: AstrBotConfig | dict | None = None):
         super().__init__(context)
@@ -102,8 +104,10 @@ class GroupCardReminder(Star):
 
         single_limit = read_limit("single_mention_limit", "单次 @ 人数限额")
         daily_limit = read_limit("daily_mention_limit", "每日 @ 总人数限额")
+        kick_limit = read_limit("kick_after_mentions", "自动踢人提醒次数")
         return PluginSettings(
-            groups, keywords, mode, check_times, single_limit, daily_limit, excluded_qq_ids
+            groups, keywords, mode, check_times, single_limit, daily_limit,
+            kick_limit, excluded_qq_ids
         )
 
     async def _accounts(self) -> list[tuple[int, object]]:
@@ -140,7 +144,7 @@ class GroupCardReminder(Star):
                     API_TIMEOUT,
                 )
                 invalid = invalid_cards(members, keywords, mode, excluded_qq_ids)
-                return bot_id, client, invalid, len(members)
+                return bot_id, client, invalid, members
             except Exception as exc:
                 logger.warning(f"[{PLUGIN_NAME}] 账号 {bot_id} 查询群 {group_id} 失败：{exc}")
         raise RuntimeError("所有已连接 QQ 账号均无法获取完整群成员列表")
@@ -170,19 +174,94 @@ class GroupCardReminder(Star):
                     remaining = self._state.remaining(
                         group_id, day, settings.daily_mention_limit
                     )
-                    if remaining == 0:
-                        self._state.claim(
-                            group_id, day, check_time, limit=settings.daily_mention_limit
-                        )
-                        logger.info(f"[{PLUGIN_NAME}] 群 {group_id} 今日 @额度已用尽，跳过 {check_time}")
-                        continue
-                    bot_id, client, invalid, total = await self._scan_group(
+                    bot_id, client, invalid, members = await self._scan_group(
                         group_id,
                         settings.keywords,
                         settings.mode,
                         accounts,
                         settings.excluded_qq_ids,
                     )
+                    # 踢人次数只属于当前名片规则；白名单、改名和离群都会清零。
+                    roles = {int(item["user_id"]): item.get("role") for item in members}
+                    eligible_ids = {
+                        item["user_id"] for item in invalid
+                        if item["user_id"] != bot_id and roles.get(item["user_id"]) == "member"
+                    }
+                    rule = json.dumps(
+                        [settings.mode, sorted(settings.keywords), settings.kick_after_mentions],
+                        ensure_ascii=False,
+                    )
+                    strikes = (
+                        self._state.sync_strikes(group_id, rule, eligible_ids)
+                        if settings.kick_after_mentions or self._state.has_strike_state(group_id)
+                        else {}
+                    )
+                    due_ids = set()
+                    if settings.kick_after_mentions:
+                        due_ids = {
+                            user_id for user_id in eligible_ids
+                            if strikes.get(user_id, 0) >= settings.kick_after_mentions
+                        }
+                    for user_id in sorted(due_ids):
+                        if roles.get(bot_id) not in ("owner", "admin"):
+                            logger.error(f"[{PLUGIN_NAME}] 群 {group_id} 发送账号无管理权限，无法踢出 {user_id}")
+                            break
+                        try:
+                            fresh = await asyncio.wait_for(
+                                client.call_action(
+                                    "get_group_member_info", group_id=group_id,
+                                    user_id=user_id, no_cache=True, self_id=bot_id,
+                                ), API_TIMEOUT,
+                            )
+                            if (
+                                not isinstance(fresh, dict)
+                                or int(fresh.get("user_id", 0)) != user_id
+                            ):
+                                continue
+                            if fresh.get("role") in ("owner", "admin"):
+                                self._state.set_strike(group_id, user_id, 0)
+                                continue
+                            if fresh.get("role") != "member":
+                                continue
+                            if not invalid_cards([fresh], settings.keywords, settings.mode,
+                                                 settings.excluded_qq_ids):
+                                self._state.set_strike(group_id, user_id, 0)
+                                continue
+                            # 先清零，成功踢出后重新入群也不会立刻再次被踢。
+                            self._state.set_strike(group_id, user_id, 0)
+                            try:
+                                await asyncio.wait_for(
+                                    client.call_action(
+                                        "set_group_kick", group_id=group_id, user_id=user_id,
+                                        reject_add_request=False, self_id=bot_id,
+                                    ), API_TIMEOUT,
+                                )
+                            except Exception:
+                                # 明确仍是同一群成员时恢复计数；查询不确定时保守地重新提醒。
+                                try:
+                                    current = await asyncio.wait_for(
+                                        client.call_action(
+                                            "get_group_member_info", group_id=group_id,
+                                            user_id=user_id, no_cache=True, self_id=bot_id,
+                                        ), API_TIMEOUT,
+                                    )
+                                    if (isinstance(fresh.get("join_time"), int)
+                                            and fresh["join_time"] > 0
+                                            and int(current.get("user_id", 0)) == user_id
+                                            and current.get("join_time") == fresh["join_time"]):
+                                        self._state.set_strike(group_id, user_id, strikes[user_id])
+                                except Exception:
+                                    pass
+                                raise
+                            logger.info(f"[{PLUGIN_NAME}] 已将 {user_id} 踢出群 {group_id}，未限制再次加群")
+                        except Exception as exc:
+                            logger.error(f"[{PLUGIN_NAME}] 群 {group_id} 踢出 {user_id} 失败：{exc}")
+                    invalid = [item for item in invalid if item["user_id"] not in due_ids]
+                    if remaining == 0:
+                        self._state.claim(group_id, day, check_time,
+                                          limit=settings.daily_mention_limit)
+                        logger.info(f"[{PLUGIN_NAME}] 群 {group_id} 今日 @额度已用尽")
+                        continue
                     # 两种额度同时生效，先取较小值；0 在配置中代表不限额。
                     limits = [
                         limit for limit in (settings.single_mention_limit, remaining) if limit
@@ -193,7 +272,9 @@ class GroupCardReminder(Star):
                         selected = invalid
                     else:
                         mention_counts = self._state.member_mention_counts(group_id)
-                        selected = choose_reminder_targets(invalid, selection_limit, mention_counts)
+                        selected = choose_reminder_targets(
+                            invalid, selection_limit, mention_counts
+                        )
                     messages = reminder_messages(selected, self.config.get("reminder_text", ""))
                     # 在发送前原子预留 @额度；失败或重载后不会超额或重复 @。
                     if not self._state.claim(
@@ -214,14 +295,18 @@ class GroupCardReminder(Star):
                             ),
                             API_TIMEOUT,
                         )
+                        batch_ids = [
+                            int(part["data"]["qq"]) for part in message if part["type"] == "at"
+                        ]
                         self._state.record_sent_members(
-                            group_id,
-                            [int(part["data"]["qq"]) for part in message if part["type"] == "at"],
+                            group_id, batch_ids,
+                            eligible_ids.intersection(batch_ids)
+                            if settings.kick_after_mentions else set(),
                         )
                         if batch_index + 1 < len(messages):
                             await asyncio.sleep(1)
                     logger.info(
-                        f"[{PLUGIN_NAME}] 群 {group_id} {check_time} 检查完成：{total} 位成员，"
+                        f"[{PLUGIN_NAME}] 群 {group_id} {check_time} 检查完成：{len(members)} 位成员，"
                         f"{len(invalid)} 位命中提醒条件，本次 @ {len(selected)} 位，"
                         f"发送 {len(messages)} 条提醒"
                     )
@@ -280,7 +365,7 @@ class GroupCardReminder(Star):
             if not accounts:
                 yield event.plain_result("没有已连接的 QQ 账号，暂时无法检查。")
                 return
-            _, _, invalid, total = await self._scan_group(
+            _, _, invalid, members = await self._scan_group(
                 int(group_id),
                 settings.keywords,
                 settings.mode,
@@ -296,7 +381,7 @@ class GroupCardReminder(Star):
             yield event.plain_result(f"检查失败：{exc}")
             return
         shown = invalid[:30]
-        lines = [f"本群 {total} 位成员中，{len(invalid)} 位符合“{settings.mode}”条件。"]
+        lines = [f"本群 {len(members)} 位成员中，{len(invalid)} 位需要提醒。"]
         if settings.single_mention_limit > 0:
             lines.append(f"单次 @限额：{settings.single_mention_limit} 人。")
         if settings.daily_mention_limit > 0:

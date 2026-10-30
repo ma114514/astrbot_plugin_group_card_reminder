@@ -68,13 +68,15 @@ plugin_module = load_plugin()
 
 class FakeClient:
     def __init__(
-        self, bot_id, members=None, *, query_error=False, send_error=False, fail_on_send=None
+        self, bot_id, members=None, *, query_error=False, send_error=False,
+        fail_on_send=None, kick_error=False
     ):
         self.bot_id = bot_id
         self.members = members
         self.query_error = query_error
         self.send_error = send_error
         self.fail_on_send = fail_on_send
+        self.kick_error = kick_error
         self.calls = []
 
     async def call_action(self, action, **kwargs):
@@ -85,6 +87,16 @@ class FakeClient:
             if self.query_error:
                 raise RuntimeError("群不存在")
             return self.members
+        if action == "get_group_member_info":
+            for member in self.members:
+                if member["user_id"] == kwargs["user_id"]:
+                    return dict(member)
+            raise RuntimeError("成员不在群内")
+        if action == "set_group_kick":
+            if self.kick_error:
+                raise RuntimeError("没有权限")
+            self.members = [m for m in self.members if m["user_id"] != kwargs["user_id"]]
+            return None
         if action == "send_group_msg":
             if self.send_error or (
                 self.fail_on_send is not None and len(self.sent()) == self.fail_on_send
@@ -110,7 +122,8 @@ class FakePlatform:
 
 
 def make_member(user_id, card):
-    return {"user_id": user_id, "card": card, "nickname": "QQ 昵称"}
+    return {"user_id": user_id, "card": card, "nickname": "QQ 昵称",
+            "role": "member", "join_time": 1000}
 
 
 class RuleTests(unittest.TestCase):
@@ -141,7 +154,7 @@ class RuleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_check_times("09:00")
         self.assertEqual(parse_excluded_qq_ids([" 100 ", "200", "100", ""]), {100, 200})
-        with self.assertRaisesRegex(ValueError, "第 2 个排除的 QQ 号"):
+        with self.assertRaisesRegex(ValueError, "白名单第 2 项"):
             parse_excluded_qq_ids(["100", "not-a-qq"])
 
     def test_positive_negative_contains_empty_card_and_qq_exclusion(self):
@@ -203,6 +216,8 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(schema["check_times"]["default"], ["09:00"])
         self.assertEqual(schema["single_mention_limit"]["default"], 0)
         self.assertEqual(schema["daily_mention_limit"]["default"], 0)
+        self.assertEqual(schema["kick_after_mentions"]["default"], 0)
+        self.assertEqual(schema["excluded_qq_ids"]["description"], "白名单 QQ 号")
         self.assertEqual(schema["match_mode"]["options"], [MODE_MISSING, MODE_PRESENT])
         self.assertNotIn("excluded_bot_ids", schema)
         self.assertNotIn("check_time", schema)
@@ -641,6 +656,112 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             DailyState(self.path).days,
             {"123@09:00": "2026-09-22", "@count:123:2026-09-22": "0"},
         )
+
+    async def test_kick_only_on_next_check_and_rejoin_starts_again(self):
+        first = FakeClient(100, [{**make_member(100, "部门"), "role": "admin"},
+                                 make_member(10, "")])
+        self.config["kick_after_mentions"] = 1
+        plugin = self.make_plugin(first)
+        await plugin._run_at("09:00", self.day)
+        self.assertEqual(first.kick_error, False)
+        self.assertFalse(any(action == "set_group_kick" for action, _ in first.calls))
+        self.assertEqual(DailyState(self.path).strike_counts(123), {10: 1})
+        await plugin._run_at("18:30", datetime(2026, 9, 22, 18, 30, tzinfo=BEIJING))
+        kicks = [params for action, params in first.calls if action == "set_group_kick"]
+        self.assertEqual(len(kicks), 1)
+        self.assertIs(kicks[0]["reject_add_request"], False)
+        self.assertEqual(DailyState(self.path).strike_counts(123), {})
+        first.members.append(make_member(10, ""))
+        plugin = self.make_plugin(first)
+        await plugin._run_at("09:00", datetime(2026, 9, 23, 9, 0, tzinfo=BEIJING))
+        self.assertEqual(len([a for a, _ in first.calls if a == "set_group_kick"]), 1)
+        self.assertEqual(DailyState(self.path).strike_counts(123), {10: 1})
+
+    async def test_corrected_card_and_whitelist_clear_strikes(self):
+        first = FakeClient(100, [{**make_member(100, "部门"), "role": "admin"},
+                                 make_member(10, "")])
+        plugin = self.make_plugin(first)
+        plugin.config["kick_after_mentions"] = 1
+        await plugin._run_at("09:00", self.day)
+        first.members[1]["card"] = "部门"
+        await plugin._run_at("18:30", datetime(2026, 9, 22, 18, 30, tzinfo=BEIJING))
+        self.assertEqual(DailyState(self.path).strike_counts(123), {})
+        first.members[1]["card"] = ""
+        plugin.config["excluded_qq_ids"] = ["10"]
+        await plugin._run_at("09:00", datetime(2026, 9, 23, 9, 0, tzinfo=BEIJING))
+        self.assertEqual(DailyState(self.path).strike_counts(123), {})
+        self.assertFalse(any(action == "set_group_kick" for action, _ in first.calls))
+
+    async def test_kick_runs_when_daily_at_quota_is_full(self):
+        first = FakeClient(100, [{**make_member(100, "部门"), "role": "admin"},
+                                 make_member(10, "")])
+        plugin = self.make_plugin(first)
+        plugin.config.update(kick_after_mentions=1, daily_mention_limit=1)
+        await plugin._run_at("09:00", self.day)
+        await plugin._run_at("18:30", datetime(2026, 9, 22, 18, 30, tzinfo=BEIJING))
+        self.assertEqual(len([a for a, _ in first.calls if a == "set_group_kick"]), 1)
+
+    async def test_kick_failure_restores_strikes_and_uses_sender_only(self):
+        first = FakeClient(100, [{**make_member(100, "部门"), "role": "admin"},
+                                 make_member(10, "")], kick_error=True)
+        plugin = self.make_plugin(first)
+        plugin.config["kick_after_mentions"] = 1
+        await plugin._run_at("09:00", self.day)
+        await plugin._run_at("18:30", datetime(2026, 9, 22, 18, 30, tzinfo=BEIJING))
+        self.assertEqual(DailyState(self.path).strike_counts(123), {10: 1})
+        self.assertEqual(len(first.sent()), 1)
+
+    async def test_no_kick_for_admin_or_sender(self):
+        first = FakeClient(100, [{**make_member(100, ""), "role": "admin"},
+                                 {**make_member(10, ""), "role": "admin"}])
+        plugin = self.make_plugin(first)
+        plugin.config["kick_after_mentions"] = 1
+        await plugin._run_at("09:00", self.day)
+        await plugin._run_at("18:30", datetime(2026, 9, 22, 18, 30, tzinfo=BEIJING))
+        self.assertEqual(DailyState(self.path).strike_counts(123), {})
+        self.assertFalse(any(action == "set_group_kick" for action, _ in first.calls))
+
+    async def test_present_mode_and_rule_change_start_new_count(self):
+        first = FakeClient(100, [{**make_member(100, ""), "role": "admin"},
+                                 make_member(10, "部门")])
+        plugin = self.make_plugin(first)
+        plugin.config.update(match_mode=MODE_PRESENT, kick_after_mentions=1)
+        await plugin._run_at("09:00", self.day)
+        self.assertEqual(DailyState(self.path).strike_counts(123), {10: 1})
+        plugin.config["keywords"] = ["学生"]
+        await plugin._run_at("18:30", datetime(2026, 9, 22, 18, 30, tzinfo=BEIJING))
+        self.assertEqual(DailyState(self.path).strike_counts(123), {})
+        self.assertFalse(any(action == "set_group_kick" for action, _ in first.calls))
+
+    async def test_sender_without_admin_rights_does_not_use_other_account(self):
+        members = [make_member(100, "部门"), make_member(10, "")]
+        first = FakeClient(100, members)
+        second = FakeClient(200, members)
+        plugin = self.make_plugin(first, second)
+        plugin.config["kick_after_mentions"] = 1
+        await plugin._run_at("09:00", self.day)
+        await plugin._run_at("18:30", datetime(2026, 9, 22, 18, 30, tzinfo=BEIJING))
+        self.assertFalse(any(action == "set_group_kick" for action, _ in first.calls))
+        self.assertFalse(any(action == "set_group_kick" for action, _ in second.calls))
+        self.assertEqual(DailyState(self.path).strike_counts(123), {10: 1})
+
+    async def test_fresh_member_info_prevents_kick_after_card_changes(self):
+        class UpdatedCardClient(FakeClient):
+            async def call_action(self, action, **kwargs):
+                result = await super().call_action(action, **kwargs)
+                if action == "get_group_member_info" and kwargs["user_id"] == 10:
+                    result["card"] = "部门"
+                return result
+
+        first = UpdatedCardClient(100, [
+            {**make_member(100, "部门"), "role": "admin"}, make_member(10, "")
+        ])
+        plugin = self.make_plugin(first)
+        plugin.config["kick_after_mentions"] = 1
+        await plugin._run_at("09:00", self.day)
+        await plugin._run_at("18:30", datetime(2026, 9, 22, 18, 30, tzinfo=BEIJING))
+        self.assertFalse(any(action == "set_group_kick" for action, _ in first.calls))
+        self.assertEqual(DailyState(self.path).strike_counts(123), {})
 
 
 if __name__ == "__main__":

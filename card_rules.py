@@ -36,18 +36,18 @@ def parse_group_ids(raw: list[str]) -> list[int]:
 
 
 def parse_excluded_qq_ids(raw: list[str]) -> set[int]:
-    """读取不进入 @ 名单的 QQ 号，与账号是否为机器人无关。"""
+    """读取白名单 QQ 号。"""
     if not isinstance(raw, list):
-        raise ValueError("排除的 QQ 号必须是列表")
+        raise ValueError("白名单 QQ 号必须逐项填写")
     excluded_ids = set()
     for index, entry in enumerate(raw, 1):
         if not isinstance(entry, str):
-            raise ValueError(f"第 {index} 个排除的 QQ 号必须是文本")
+            raise ValueError(f"白名单第 {index} 项必须是 QQ 号文本")
         value = entry.strip()
         if not value:
             continue
         if not value.isascii() or not value.isdigit() or int(value) <= 0:
-            raise ValueError(f"第 {index} 个排除的 QQ 号无效：{entry}")
+            raise ValueError(f"白名单第 {index} 项不是有效 QQ 号：{entry}")
         excluded_ids.add(int(value))
     return excluded_ids
 
@@ -139,7 +139,7 @@ def invalid_cards(
         if user_id in seen:
             continue
         seen.add(user_id)
-        # 只依据用户配置的 QQ 号排除；协议端的机器人标记不参与判断。
+        # 白名单由 QQ 号决定；协议端的其他成员属性不参与筛选。
         if user_id in excluded_qq_ids:
             continue
         card = member["card"]
@@ -201,7 +201,7 @@ def reminder_messages(invalid: list[dict], reminder_text: str) -> list[list[dict
             {
                 "type": "text",
                 "data": {
-                    "text": f"{text}\n群名片不符合要求：共 {len(invalid)} 人"
+                    "text": f"{text}\n本次提醒 {len(invalid)} 人"
                     f"（第 {index}/{len(batches)} 批）\n"
                 },
             }
