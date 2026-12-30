@@ -1,7 +1,7 @@
 """无需启动 AstrBot 的规则及 OneBot 调用测试。"""
 
 import asyncio
-import importlib.util
+import importlib
 import json
 import logging
 import random
@@ -14,9 +14,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parent))
 
-from card_rules import (
+from astrbot_plugin_group_card_reminder.card_rules import (
     BEIJING,
     MODE_MISSING,
     MODE_PRESENT,
@@ -31,7 +31,7 @@ from card_rules import (
     parse_match_mode,
     reminder_messages,
 )
-from daily_state import DailyState
+from astrbot_plugin_group_card_reminder.daily_state import DailyState
 
 
 class Star:
@@ -55,12 +55,8 @@ def load_plugin():
     star.Star = Star
     star.StarTools = types.SimpleNamespace(get_data_dir=lambda name: "/tmp")
     star.register = lambda *args, **kwargs: lambda cls: cls
-    spec = importlib.util.spec_from_file_location("group_card_plugin_under_test", ROOT / "main.py")
-    module = importlib.util.module_from_spec(spec)
-    modules["group_card_plugin_under_test"] = module
     with patch.dict(sys.modules, modules):
-        spec.loader.exec_module(module)
-    return module
+        return importlib.import_module("astrbot_plugin_group_card_reminder.main")
 
 
 plugin_module = load_plugin()
@@ -68,8 +64,14 @@ plugin_module = load_plugin()
 
 class FakeClient:
     def __init__(
-        self, bot_id, members=None, *, query_error=False, send_error=False,
-        fail_on_send=None, kick_error=False
+        self,
+        bot_id,
+        members=None,
+        *,
+        query_error=False,
+        send_error=False,
+        fail_on_send=None,
+        kick_error=False,
     ):
         self.bot_id = bot_id
         self.members = members
@@ -122,8 +124,13 @@ class FakePlatform:
 
 
 def make_member(user_id, card):
-    return {"user_id": user_id, "card": card, "nickname": "QQ 昵称",
-            "role": "member", "join_time": 1000}
+    return {
+        "user_id": user_id,
+        "card": card,
+        "nickname": "QQ 昵称",
+        "role": "member",
+        "join_time": 1000,
+    }
 
 
 class RuleTests(unittest.TestCase):
@@ -290,6 +297,7 @@ class RuleTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     state.record_sent_members(123, [11, 12])
             self.assertEqual(state.member_mention_counts(123), {11: 1})
+
 
 class PluginTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -555,9 +563,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.config["daily_mention_limit"] = 1
         for offset in range(3):
             plugin = self.make_plugin(first)
-            await plugin._run_at(
-                "09:00", datetime(2026, 9, 22 + offset, 9, 0, tzinfo=BEIJING)
-            )
+            await plugin._run_at("09:00", datetime(2026, 9, 22 + offset, 9, 0, tzinfo=BEIJING))
         at_ids = [
             part["data"]["qq"]
             for message in first.sent()
@@ -658,8 +664,9 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_kick_only_on_next_check_and_rejoin_starts_again(self):
-        first = FakeClient(100, [{**make_member(100, "部门"), "role": "admin"},
-                                 make_member(10, "")])
+        first = FakeClient(
+            100, [{**make_member(100, "部门"), "role": "admin"}, make_member(10, "")]
+        )
         self.config["kick_after_mentions"] = 1
         plugin = self.make_plugin(first)
         await plugin._run_at("09:00", self.day)
@@ -677,9 +684,193 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([a for a, _ in first.calls if a == "set_group_kick"]), 1)
         self.assertEqual(DailyState(self.path).strike_counts(123), {10: 1})
 
+    def kick_scenario(self):
+        self.config["kick_after_mentions"] = 1
+        target = make_member(10, "")
+        first = FakeClient(100, [dict(make_member(100, "部门"), role="admin"), target])
+        return self.make_plugin(first), first, target
+
+    async def test_rejoin_between_scans_resets_even_after_reload(self):
+        plugin, client, target = self.kick_scenario()
+        await plugin._run_at("09:00", self.day)
+        target["join_time"] += 1
+        plugin = self.make_plugin(client)
+        await plugin._run_at("18:30", self.day)
+        self.assertEqual(len(client.sent()), 2)
+        self.assertNotIn("set_group_kick", [a for a, _ in client.calls])
+        self.assertEqual(plugin._state.member_mention_counts(123), {10: 2})
+        self.assertEqual(plugin._state.strike_counts(123), {10: 1})
+        await self.make_plugin(client)._run_at("09:00", self.day.replace(day=23))
+        self.assertEqual([a for a, _ in client.calls].count("set_group_kick"), 1)
+
+    async def test_rejoin_between_scan_and_action_restarts_count(self):
+        plugin, client, target = self.kick_scenario()
+        await plugin._run_at("09:00", self.day)
+        original = client.call_action
+
+        async def change(action, **params):
+            if action == "get_group_member_info":
+                target["join_time"] += 1
+            return await original(action, **params)
+
+        with patch.object(client, "call_action", change):
+            await plugin._run_at("18:30", self.day)
+        self.assertEqual(len(client.sent()), 2)
+        self.assertNotIn("set_group_kick", [a for a, _ in client.calls])
+        await self.make_plugin(client)._run_at("09:00", self.day.replace(day=23))
+        self.assertEqual([a for a, _ in client.calls].count("set_group_kick"), 1)
+
+    async def test_no_capacity_on_rejoin_clears_old_count_without_new_credit(self):
+        plugin, client, target = self.kick_scenario()
+        plugin.config["daily_mention_limit"] = 1
+        await plugin._run_at("09:00", self.day)
+        target["join_time"] += 1
+        await plugin._run_at("18:30", self.day)
+        self.assertEqual(DailyState(self.path).strike_counts(123), {})
+        self.assertEqual(len(client.sent()), 1)
+        self.assertNotIn("set_group_kick", [a for a, _ in client.calls])
+
+    async def test_invalid_or_ambiguous_join_times_only_allow_reminders(self):
+        plugin, client, target = self.kick_scenario()
+        await plugin._run_at("09:00", self.day)
+        for index, value in enumerate((None, True, -1, 0, "1000", 1000.0, 2**50)):
+            with self.subTest(join_time=value):
+                if value is None:
+                    target.pop("join_time")
+                else:
+                    target["join_time"] = value
+                await plugin._run_at("09:00", self.day.replace(day=23 + index))
+                self.assertEqual(plugin._state.strike_counts(123), {})
+        target["join_time"] = 1000
+        client.members.append(dict(target, join_time=2000))
+        await plugin._run_at("09:00", self.day.replace(day=30))
+        self.assertEqual(plugin._state.strike_counts(123), {})
+        self.assertEqual(len(client.sent()), 9)
+        self.assertNotIn("set_group_kick", [a for a, _ in client.calls])
+
+    async def test_unverified_final_lookup_never_kicks_or_keeps_credit(self):
+        plugin, client, target = self.kick_scenario()
+        original = client.call_action
+        for index, changes in enumerate(
+            (
+                {"join_time": None},
+                {"join_time": False},
+                {"role": "admin"},
+                {"group_id": 999},
+                {"user_id": 99},
+                {"role": None},
+            )
+        ):
+            day = self.day.replace(day=22 + index)
+            await plugin._run_at("09:00", day)
+            self.assertEqual(plugin._state.strike_counts(123), {10: 1})
+
+            async def lookup(action, changes=changes, **params):
+                if action == "get_group_member_info":
+                    return dict(target, **changes)
+                return await original(action, **params)
+
+            with patch.object(client, "call_action", lookup):
+                await plugin._run_at("18:30", day)
+            self.assertEqual(DailyState(self.path).strike_counts(123), {})
+        self.assertNotIn("set_group_kick", [a for a, _ in client.calls])
+
+    async def test_failed_kick_after_rejoin_does_not_restore_credit(self):
+        plugin, client, target = self.kick_scenario()
+        await plugin._run_at("09:00", self.day)
+        original = client.call_action
+
+        async def change(action, **params):
+            if action == "set_group_kick":
+                target["join_time"] += 1
+                raise TimeoutError()
+            return await original(action, **params)
+
+        with patch.object(client, "call_action", change):
+            await plugin._run_at("18:30", self.day)
+        self.assertEqual(plugin._state.strike_counts(123), {})
+        await self.make_plugin(client)._run_at("09:00", self.day.replace(day=23))
+        self.assertEqual(len(client.sent()), 2)
+        self.assertNotIn("set_group_kick", [a for a, _ in client.calls])
+
+    async def test_unacknowledged_reminder_does_not_count(self):
+        plugin, client, _ = self.kick_scenario()
+        original = client.call_action
+
+        async def lose_receipt(action, **params):
+            result = await original(action, **params)
+            return {} if action == "send_group_msg" else result
+
+        with patch.object(client, "call_action", lose_receipt):
+            await plugin._run_at("09:00", self.day)
+        self.assertEqual(plugin._state.strike_counts(123), {})
+        self.assertEqual(plugin._state.member_mention_counts(123), {})
+        await plugin._run_at("18:30", self.day)
+        self.assertEqual(len(client.sent()), 2)
+        self.assertNotIn("set_group_kick", [a for a, _ in client.calls])
+
+    async def test_unbound_counter_is_never_an_authorization_to_kick(self):
+        plugin, client, _ = self.kick_scenario()
+        await plugin._run_at("09:00", self.day)
+        state = json.loads(self.path.read_text())
+        state = {k: v for k, v in state.items() if not k.startswith("@strike:123:")}
+        state["@strike:123:10"] = "9"
+        self.path.write_text(json.dumps(state))
+        await self.make_plugin(client)._run_at("18:30", self.day)
+        self.assertEqual(len(client.sent()), 2)
+        self.assertNotIn("set_group_kick", [a for a, _ in client.calls])
+        self.assertEqual(DailyState(self.path).strike_counts(123), {10: 1})
+
+    async def test_rejoin_before_threshold_requires_all_new_reminders(self):
+        plugin, client, target = self.kick_scenario()
+        plugin.config["kick_after_mentions"] = 2
+        await plugin._run_at("09:00", self.day)
+        target["join_time"] += 1
+        await plugin._run_at("18:30", self.day)
+        self.assertEqual(plugin._state.strike_counts(123), {10: 1})
+        next_day = self.day.replace(day=23)
+        await plugin._run_at("09:00", next_day)
+        self.assertEqual(plugin._state.strike_counts(123), {10: 2})
+        self.assertEqual(len(client.sent()), 3)
+        await plugin._run_at("18:30", next_day)
+        self.assertEqual([a for a, _ in client.calls].count("set_group_kick"), 1)
+
+    async def test_final_lookup_timeout_discards_the_previous_count(self):
+        plugin, client, _ = self.kick_scenario()
+        await plugin._run_at("09:00", self.day)
+        original = client.call_action
+
+        async def fail(action, **params):
+            if action == "get_group_member_info":
+                raise TimeoutError()
+            return await original(action, **params)
+
+        with patch.object(client, "call_action", fail):
+            await plugin._run_at("18:30", self.day)
+        self.assertEqual(plugin._state.strike_counts(123), {})
+        await plugin._run_at("09:00", self.day.replace(day=23))
+        self.assertEqual(len(client.sent()), 2)
+        self.assertNotIn("set_group_kick", [a for a, _ in client.calls])
+
+    async def test_disabled_during_final_lookup_skips_kick(self):
+        plugin, client, _ = self.kick_scenario()
+        await plugin._run_at("09:00", self.day)
+        original = client.call_action
+
+        async def disable(action, **params):
+            if action == "get_group_member_info":
+                plugin.config["kick_after_mentions"] = 0
+            return await original(action, **params)
+
+        with patch.object(client, "call_action", disable):
+            await plugin._run_at("18:30", self.day)
+        self.assertNotIn("set_group_kick", [a for a, _ in client.calls])
+        self.assertEqual(plugin._state.strike_counts(123), {})
+
     async def test_corrected_card_and_whitelist_clear_strikes(self):
-        first = FakeClient(100, [{**make_member(100, "部门"), "role": "admin"},
-                                 make_member(10, "")])
+        first = FakeClient(
+            100, [{**make_member(100, "部门"), "role": "admin"}, make_member(10, "")]
+        )
         plugin = self.make_plugin(first)
         plugin.config["kick_after_mentions"] = 1
         await plugin._run_at("09:00", self.day)
@@ -693,8 +884,9 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(action == "set_group_kick" for action, _ in first.calls))
 
     async def test_kick_runs_when_daily_at_quota_is_full(self):
-        first = FakeClient(100, [{**make_member(100, "部门"), "role": "admin"},
-                                 make_member(10, "")])
+        first = FakeClient(
+            100, [{**make_member(100, "部门"), "role": "admin"}, make_member(10, "")]
+        )
         plugin = self.make_plugin(first)
         plugin.config.update(kick_after_mentions=1, daily_mention_limit=1)
         await plugin._run_at("09:00", self.day)
@@ -702,8 +894,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([a for a, _ in first.calls if a == "set_group_kick"]), 1)
 
     async def test_kick_failure_restores_strikes_and_uses_sender_only(self):
-        first = FakeClient(100, [{**make_member(100, "部门"), "role": "admin"},
-                                 make_member(10, "")], kick_error=True)
+        first = FakeClient(
+            100,
+            [{**make_member(100, "部门"), "role": "admin"}, make_member(10, "")],
+            kick_error=True,
+        )
         plugin = self.make_plugin(first)
         plugin.config["kick_after_mentions"] = 1
         await plugin._run_at("09:00", self.day)
@@ -712,8 +907,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(first.sent()), 1)
 
     async def test_no_kick_for_admin_or_sender(self):
-        first = FakeClient(100, [{**make_member(100, ""), "role": "admin"},
-                                 {**make_member(10, ""), "role": "admin"}])
+        first = FakeClient(
+            100,
+            [{**make_member(100, ""), "role": "admin"}, {**make_member(10, ""), "role": "admin"}],
+        )
         plugin = self.make_plugin(first)
         plugin.config["kick_after_mentions"] = 1
         await plugin._run_at("09:00", self.day)
@@ -722,8 +919,9 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(action == "set_group_kick" for action, _ in first.calls))
 
     async def test_present_mode_and_rule_change_start_new_count(self):
-        first = FakeClient(100, [{**make_member(100, ""), "role": "admin"},
-                                 make_member(10, "部门")])
+        first = FakeClient(
+            100, [{**make_member(100, ""), "role": "admin"}, make_member(10, "部门")]
+        )
         plugin = self.make_plugin(first)
         plugin.config.update(match_mode=MODE_PRESENT, kick_after_mentions=1)
         await plugin._run_at("09:00", self.day)
@@ -753,9 +951,9 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                     result["card"] = "部门"
                 return result
 
-        first = UpdatedCardClient(100, [
-            {**make_member(100, "部门"), "role": "admin"}, make_member(10, "")
-        ])
+        first = UpdatedCardClient(
+            100, [{**make_member(100, "部门"), "role": "admin"}, make_member(10, "")]
+        )
         plugin = self.make_plugin(first)
         plugin.config["kick_after_mentions"] = 1
         await plugin._run_at("09:00", self.day)

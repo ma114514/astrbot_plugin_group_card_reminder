@@ -2,7 +2,7 @@ name: astrbot_plugin_group_card_reminder
 display_name: 群名片定时提醒
 desc: 定时检查群名片，提醒未达要求的成员，并可在多次提醒后踢出
 help: 在目标群发送 /群名片检查 可预览结果（仅 AstrBot 管理员）
-version: v0.2.0
+version: v0.2.1
 author: ma114514
 repo: "https://github.com/ma114514/astrbot_plugin_group_card_reminder"
 astrbot_version: ">=4.27.5,<5"

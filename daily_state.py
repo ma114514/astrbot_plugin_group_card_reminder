@@ -68,7 +68,7 @@ class DailyState:
         return dict(counts)
 
     def record_sent_members(
-        self, group_id: int, member_ids: list[int], strike_ids: set[int] | None = None
+        self, group_id: int, member_ids: list[int], memberships: dict[int, int] | None = None
     ) -> None:
         """仅在发送接口确认成功后记录这一批实际 @ 的成员。"""
         if not member_ids:
@@ -77,20 +77,25 @@ class DailyState:
             raise ValueError("已 @ 成员 QQ 号无效")
         if len(set(member_ids)) != len(member_ids):
             raise ValueError("同一批提醒包含重复成员")
-        strike_ids = strike_ids or set()
-        if not strike_ids.issubset(member_ids):
+        memberships = memberships or {}
+        if not memberships.keys() <= set(member_ids):
             raise ValueError("踢人计数必须来自本批已 @ 成员")
+        if any(type(joined) is not int or joined <= 0 for joined in memberships.values()):
+            raise ValueError("入群时间无效")
         next_counts = self.member_mention_counts(group_id)
         updated = dict(self.days)
         for user_id in member_ids:
             next_counts[user_id] = next_counts.get(user_id, 0) + 1
             updated[f"{self.MEMBER_PREFIX}{group_id}:{user_id}"] = str(next_counts[user_id])
-            if user_id in strike_ids:
-                key = f"{self.STRIKE_PREFIX}{group_id}:{user_id}"
+            if user_id in memberships:
+                key = self._strike_key(group_id, user_id, memberships[user_id])
                 updated[key] = str(int(updated.get(key, "0")) + 1)
         self._save(updated)
         # 只有文件替换成功后才推进缓存；失败时下次读取仍看到旧记录。
         self._member_counts_by_group[group_id] = next_counts
+
+    def _strike_key(self, group_id: int, user_id: int, joined: int) -> str:
+        return f"{self.STRIKE_PREFIX}{group_id}:{user_id}:{joined}"
 
     def strike_counts(self, group_id: int) -> dict[int, int]:
         prefix = f"{self.STRIKE_PREFIX}{group_id}:"
@@ -98,35 +103,40 @@ class DailyState:
         for key, value in self.days.items():
             if not key.startswith(prefix):
                 continue
-            user_id = key[len(prefix):]
-            if not user_id.isascii() or not user_id.isdigit() or int(user_id) <= 0:
-                raise ValueError("踢人提醒记录中的 QQ 号无效")
-            if not value.isascii() or not value.isdigit() or int(value) <= 0:
-                raise ValueError("踢人提醒次数记录损坏")
+            user_id, joined = key[len(prefix) :].split(":")
+            if any(
+                not part.isascii() or not part.isdigit() or int(part) <= 0
+                for part in (user_id, joined, value)
+            ):
+                raise ValueError("踢人提醒记录损坏")
             counts[int(user_id)] = int(value)
         return counts
 
     def has_strike_state(self, group_id: int) -> bool:
         return f"{self.RULE_PREFIX}{group_id}" in self.days
 
-    def sync_strikes(self, group_id: int, rule: str, eligible_ids: set[int]) -> dict[int, int]:
-        """规则改变或成员不再符合条件时，清除其连续提醒次数。"""
-        updated = dict(self.days)
+    def sync_strikes(self, group_id: int, rule: str, memberships: dict[int, int]) -> dict[int, int]:
+        """仅保留规则、群、QQ 号和本次入群时间全部匹配的计数。"""
         rule_key = f"{self.RULE_PREFIX}{group_id}"
-        changed = updated.get(rule_key) != rule
-        for key in list(updated):
-            if key.startswith(f"{self.STRIKE_PREFIX}{group_id}:"):
-                user_id = int(key.rsplit(":", 1)[1])
-                if changed or user_id not in eligible_ids:
-                    del updated[key]
+        keep = (
+            {self._strike_key(group_id, user_id, joined) for user_id, joined in memberships.items()}
+            if self.days.get(rule_key) == rule
+            else set()
+        )
+        prefix = f"{self.STRIKE_PREFIX}{group_id}:"
+        updated = {
+            key: value
+            for key, value in self.days.items()
+            if not key.startswith(prefix) or key in keep
+        }
         updated[rule_key] = rule
         if updated != self.days:
             self._save(updated)
         return self.strike_counts(group_id)
 
-    def set_strike(self, group_id: int, user_id: int, count: int) -> None:
+    def set_strike(self, group_id: int, user_id: int, joined: int, count: int) -> None:
         updated = dict(self.days)
-        key = f"{self.STRIKE_PREFIX}{group_id}:{user_id}"
+        key = self._strike_key(group_id, user_id, joined)
         if count:
             updated[key] = str(count)
         else:

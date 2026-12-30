@@ -6,6 +6,7 @@ import heapq
 import math
 import random
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 BEIJING = timezone(timedelta(hours=8))
@@ -116,6 +117,14 @@ def next_check(now: datetime, check_times: list[str]) -> datetime:
     return min(targets)
 
 
+def join_time(member: dict) -> int | None:
+    """OneBot v11 入群时间为 Unix 秒数。缺失、布尔、未来或毫秒值不能证明身份。"""
+    joined = member.get("join_time")
+    if type(joined) is int and 0 < joined <= time.time():
+        return joined
+    return None
+
+
 def invalid_cards(
     members: list[dict], keywords: list[str], mode: str, excluded_qq_ids: set[int]
 ) -> list[dict]:
@@ -179,13 +188,10 @@ def choose_reminder_targets(
         race = (
             float("-inf")
             if draw == 0
-            else math.log(-math.log1p(-draw))
-            + (mention_counts[item["user_id"]] - minimum) * LOG_2
+            else math.log(-math.log1p(-draw)) + (mention_counts[item["user_id"]] - minimum) * LOG_2
         )
         races.append((race, item["user_id"], item))
-    selected.extend(
-        item for _, _, item in heapq.nsmallest(remaining - len(selected), races)
-    )
+    selected.extend(item for _, _, item in heapq.nsmallest(remaining - len(selected), races))
     return selected
 
 
@@ -201,8 +207,7 @@ def reminder_messages(invalid: list[dict], reminder_text: str) -> list[list[dict
             {
                 "type": "text",
                 "data": {
-                    "text": f"{text}\n本次提醒 {len(invalid)} 人"
-                    f"（第 {index}/{len(batches)} 批）\n"
+                    "text": f"{text}\n本次提醒 {len(invalid)} 人（第 {index}/{len(batches)} 批）\n"
                 },
             }
         ]
